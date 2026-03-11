@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Todoist AI</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #0d0d12; font-family: Georgia, serif; }
+    .task-row:hover { background: #1e1e2e !important; }
+    .btn-ghost:hover { background: #252538 !important; color: #eeeef5 !important; }
+    @keyframes slideIn { from { opacity:0; transform:translateX(110%) } to { opacity:1; transform:translateX(0) } }
+    @keyframes fadeIn  { from { opacity:0; transform:translateY(8px) } to { opacity:1; transform:translateY(0) } }
+    @keyframes blink   { 0%,100% { box-shadow:0 0 12px #e4433266 } 50% { box-shadow:0 0 22px #e44332aa } }
+    input, select, button { font-family: Georgia, serif; }
+    ::-webkit-scrollbar { width: 6px; } ::-webkit-scrollbar-track { background:#0d0d12 } ::-webkit-scrollbar-thumb { background:#252538; border-radius:3px }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback, useRef } = React;
+
+const API_BASE = "https://api.todoist.com/rest/v2";
+const C = {
+  bg:"#0d0d12", surface:"#16161f", border:"#252538",
+  accent:"#e44332", accentSoft:"#ff6b5b", text:"#eeeef5", textMuted:"#777799",
+  green:"#3dba78", yellow:"#f5c842", orange:"#f5823a", blue:"#4a8ef5",
+};
+const PRI = {
+  4:{ label:"P1", color:"#e44332", bg:"#2e1212" },
+  3:{ label:"P2", color:"#f5a623", bg:"#2e2012" },
+  2:{ label:"P3", color:"#4a8ef5", bg:"#12202e" },
+  1:{ label:"P4", color:"#777799", bg:"#16161f" },
+};
+const URG_STYLE = {
+  overdue:{ border:"1.5px solid #e44332", glow:"0 0 12px #e4433244", badge:{bg:"#e44332",text:"#fff",label:"⏰ GECİKTİ"} },
+  critical:{ border:"1.5px solid #f5823a", glow:"0 0 10px #f5823a33", badge:{bg:"#f5823a",text:"#fff",label:"🔥 Kritik"} },
+  urgent:{ border:"1.5px solid #f5c842", glow:"0 0 8px #f5c84222", badge:{bg:"#f5c842",text:"#111",label:"⚡ Bugün"} },
+  soon:{ border:"1.5px solid #4a8ef5", glow:"none", badge:{bg:"#4a8ef5",text:"#fff",label:"📅 Yakında"} },
+  normal:{ border:"1px solid #252538", glow:"none", badge:null },
+  none:{ border:"1px solid #252538", glow:"none", badge:null },
+};
+
+async function apiFetch(token, path, opts={}) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...opts, headers:{ Authorization:`Bearer ${token}`, "Content-Type":"application/json", ...(opts.headers||{}) }
+  });
+  if (!res.ok) throw new Error(res.status);
+  if (res.status===204) return null;
+  return res.json();
+}
+
+function getDue(task) {
+  if (!task.due) return null;
+  if (task.due.datetime) return new Date(task.due.datetime);
+  if (task.due.date) return new Date(task.due.date+"T23:59:59");
+  return null;
+}
+
+function urgency(task) {
+  const due = getDue(task); if (!due) return "none";
+  const d = due - new Date();
+  if (d<0) return "overdue";
+  if (d<3600000) return "critical";
+  if (d<86400000) return "urgent";
+  if (d<172800000) return "soon";
+  return "normal";
+}
+
+function playSound() {
+  try {
+    const ctx = new (window.AudioContext||window.webkitAudioContext)();
+    [0,150,300].forEach((delay,i)=>{
+      const o=ctx.createOscillator(), g=ctx.createGain();
+      o.connect(g); g.connect(ctx.destination);
+      o.frequency.value=660-i*80; o.type="sine";
+      g.gain.setValueAtTime(0.3, ctx.currentTime+delay/1000);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime+delay/1000+0.3);
+      o.start(ctx.currentTime+delay/1000); o.stop(ctx.currentTime+delay/1000+0.4);
+    });
+  } catch(_){}
+}
+
+function App() {
+  const [token, setToken]       = useState(()=>localStorage.getItem("tda_token")||"");
+  const [tokenInput, setTI]     = useState("");
+  const [tasks, setTasks]       = useState([]);
+  const [projects, setProjects] = useState([]);
+  const [loading, setLoading]   = useState(false);
+  const [error, setError]       = useState("");
+  const [tab, setTab]           = useState("tasks");
+  const [proj, setProj]         = useState("all");
+  const [showAdd, setShowAdd]   = useState(false);
+  const [newT, setNewT]         = useState({content:"",priority:1,project_id:"",due_string:""});
+  const [editT, setEditT]       = useState(null);
+  const [compId, setCompId]     = useState(null);
+  const [aiLoad, setAiLoad]     = useState(false);
+  const [aiSug, setAiSug]       = useState([]);
+  const [aiPrompt, setAiP]      = useState("");
+  const [notif, setNotif]       = useState(Notification?.permission||"default");
+  const [reminders, setRem]     = useState(()=>{ try{return JSON.parse(localStorage.getItem("tda_rem")||"{}")}catch{return{}} });
+  const [popups, setPopups]     = useState([]);
+  const [remModal, setRemModal] = useState(null);
+  const [custMin, setCustMin]   = useState("");
+  const fired = useRef({});
+
+  const load = useCallback(async t => {
+    setLoading(true); setError("");
+    try {
+      const [td,pd] = await Promise.all([apiFetch(t,"/tasks"),apiFetch(t,"/projects")]);
+      setTasks(td); setProjects(pd);
+    } catch { setError("API token geçersiz veya bağlantı hatası."); }
+    finally { setLoading(false); }
+  },[]);
+
+  useEffect(()=>{ if(token) load(token); },[token]);
+  useEffect(()=>{ localStorage.setItem("tda_rem",JSON.stringify(reminders)); },[reminders]);
+
+  const connect = async () => {
+    if(!tokenInput.trim()) return;
+    localStorage.setItem("tda_token", tokenInput.trim());
+    setToken(tokenInput.trim());
+  };
+  const logout = () => { localStorage.removeItem("tda_token"); setToken(""); setTasks([]); setProjects([]); };
+
+  const reqNotif = async () => {
+    if(!("Notification" in window)) return;
+    setNotif(await Notification.requestPermission());
+  };
+
+  const triggerAlert = (task, reason) => {
+    const urg = urgency(task);
+    const id = Date.now()+Math.random();
+    setPopups(p=>[...p,{id,title:task.content,reason,urg,taskId:task.id}]);
+    setTimeout(()=>setPopups(p=>p.filter(x=>x.id!==id)),8000);
+    playSound();
+    if(Notification?.permission==="granted") {
+      new Notification(`⏰ ${task.content}`,{
+        body: reason==="overdue"?"Süresi geçti!":reason==="1day"?"1 gün kaldı":`${reason} hatırlatıcı`,
+        tag:`tda-${task.id}-${reason}`
+      });
+    }
+  };
+
+  useEffect(()=>{
+    if(!token||!tasks.length) return;
+    const check = () => {
+      const now = new Date();
+      tasks.forEach(task=>{
+        const due=getDue(task); if(!due) return;
+        [{key:"overdue",cond:due<now},{key:"1day",cond:due-now<86400000&&due-now>0}]
+          .forEach(({key,cond})=>{ const fk=`${task.id}-${key}`; if(cond&&!fired.current[fk]){fired.current[fk]=true;triggerAlert(task,key);} });
+        (reminders[task.id]||[]).forEach(mins=>{
+          const fk=`${task.id}-c-${mins}`;
+          if(now>=new Date(due-mins*60000)&&!fired.current[fk]){fired.current[fk]=true;triggerAlert(task,`${mins}dk önce`);}
+        });
+      });
+    };
+    check(); const iv=setInterval(check,30000); return()=>clearInterval(iv);
+  },[token,tasks,reminders]);
+
+  const addRem = (tid,m) => setRem(p=>({...p,[tid]:[...new Set([...(p[tid]||[]),m])]}));
+  const delRem = (tid,m) => setRem(p=>({...p,[tid]:(p[tid]||[]).filter(x=>x!==m)}));
+
+  const complete = async id => {
+    setCompId(id);
+    try { await apiFetch(token,`/tasks/${id}/close`,{method:"POST"}); setTasks(p=>p.filter(t=>t.id!==id)); setPopups(p=>p.filter(x=>x.taskId!==id)); }
+    catch { setError("Görev tamamlanamadı."); } finally { setCompId(null); }
+  };
+
+  const addTask = async () => {
+    if(!newT.content.trim()) return; setLoading(true);
+    try {
+      const b={content:newT.content,priority:+newT.priority};
+      if(newT.project_id) b.project_id=newT.project_id;
+      if(newT.due_string) b.due_string=newT.due_string;
+      const c=await apiFetch(token,"/tasks",{method:"POST",body:JSON.stringify(b)});
+      setTasks(p=>[c,...p]); setNewT({content:"",priority:1,project_id:"",due_string:""}); setShowAdd(false);
+    } catch { setError("Görev eklenemedi."); } finally { setLoading(false); }
+  };
+
+  const updateTask = async () => {
+    if(!editT) return; setLoading(true);
+    try {
+      const b={content:editT.content,priority:+editT.priority};
+      if(editT.due_string) b.due_string=editT.due_string;
+      await apiFetch(token,`/tasks/${editT.id}`,{method:"POST",body:JSON.stringify(b)});
+      setTasks(p=>p.map(t=>t.id===editT.id?{...t,...b}:t)); setEditT(null);
+    } catch { setError("Görev güncellenemedi."); } finally { setLoading(false); }
+  };
+
+  const deleteTask = async id => {
+    try { await apiFetch(token,`/tasks/${id}`,{method:"DELETE"}); setTasks(p=>p.filter(t=>t.id!==id)); }
+    catch { setError("Görev silinemedi."); }
+  };
+
+  const aiSuggest = async () => {
+    if(!aiPrompt.trim()) return; setAiLoad(true); setAiSug([]);
+    try {
+      const list=tasks.slice(0,20).map(t=>`- ${t.content} (öncelik: ${t.priority})`).join("\n");
+      const res=await fetch("https://api.anthropic.com/v1/messages",{
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({ model:"claude-sonnet-4-20250514", max_tokens:1000,
+          messages:[{role:"user",content:`Sen bir üretkenlik koçusun. Mevcut görevler:\n${list}\n\nİstek: "${aiPrompt}"\n\n3-5 görev öner. SADECE JSON array: [{"content":"...","priority":1-4,"due_string":"...veya boş"}]`}]
+        })
+      });
+      const d=await res.json();
+      const txt=d.content?.map(c=>c.text||"").join("")||"";
+      setAiSug(JSON.parse(txt.replace(/```json|```/g,"").trim()));
+    } catch { setError("AI önerileri alınamadı."); } finally { setAiLoad(false); }
+  };
+
+  const addSug = async s => {
+    setLoading(true);
+    try {
+      const b={content:s.content,priority:+s.priority}; if(s.due_string) b.due_string=s.due_string;
+      const c=await apiFetch(token,"/tasks",{method:"POST",body:JSON.stringify(b)});
+      setTasks(p=>[c,...p]); setAiSug(p=>p.filter(x=>x.content!==s.content));
+    } catch { setError("Görev eklenemedi."); } finally { setLoading(false); }
+  };
+
+  const filtered = proj==="all"?tasks:tasks.filter(t=>t.project_id===proj);
+  const getProjName = id => projects.find(p=>p.id===id)?.name||"Gelen Kutusu";
+  const urgCounts = {overdue:0,critical:0,urgent:0};
+  tasks.forEach(t=>{ const u=urgency(t); if(urgCounts[u]!==undefined) urgCounts[u]++; });
+
+  const inp = (val,onChange,ph,type="text",extra={}) => (
+    <input type={type} value={val} onChange={e=>onChange(e.target.value)} placeholder={ph}
+      style={{padding:"10px 12px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,fontSize:14,outline:"none",...extra.style}}
+      {...(extra.onKeyDown?{onKeyDown:extra.onKeyDown}:{})} />
+  );
+
+  if (!token) return (
+    <div style={{minHeight:"100vh",background:C.bg,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{width:440,padding:"52px 44px",background:C.surface,border:`1px solid ${C.border}`,borderRadius:20,animation:"fadeIn .4s ease"}}>
+        <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:6}}>
+          <div style={{width:38,height:38,background:C.accent,borderRadius:10,display:"flex",alignItems:"center",justifyContent:"center",fontSize:22}}>✓</div>
+          <h1 style={{color:C.text,fontSize:26,fontWeight:700,margin:0}}>Todoist AI</h1>
+        </div>
+        <p style={{color:C.textMuted,fontSize:13,marginBottom:36,marginTop:4}}>Akıllı görev yönetimi · Hatırlatmalar · AI önerileri</p>
+        <label style={{display:"block",color:C.textMuted,fontSize:11,fontFamily:"monospace",letterSpacing:1.5,marginBottom:8}}>API TOKEN</label>
+        <input type="password" value={tokenInput} onChange={e=>setTI(e.target.value)} onKeyDown={e=>e.key==="Enter"&&connect()}
+          placeholder="Todoist API token..."
+          style={{width:"100%",padding:"13px 15px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:10,color:C.text,fontSize:14,outline:"none",boxSizing:"border-box",marginBottom:14}} />
+        <button onClick={connect} style={{width:"100%",padding:13,background:C.accent,border:"none",borderRadius:10,color:"#fff",fontSize:15,fontWeight:700,cursor:"pointer"}}>Bağlan →</button>
+        {error && <p style={{color:C.accentSoft,fontSize:13,marginTop:12,textAlign:"center"}}>{error}</p>}
+        <p style={{color:C.textMuted,fontSize:12,marginTop:24,lineHeight:1.7}}>Token: <strong style={{color:C.text}}>Todoist → Ayarlar → Entegrasyonlar → Geliştirici</strong></p>
+      </div>
+    </div>
+  );
+
+  return (
+    <div style={{minHeight:"100vh",background:C.bg,color:C.text}}>
+      {/* POPUPS */}
+      <div style={{position:"fixed",top:20,right:20,zIndex:9999,display:"flex",flexDirection:"column",gap:10,maxWidth:340}}>
+        {popups.map(p=>{
+          const bgs={overdue:"#2e1212",critical:"#2e1a0a",urgent:"#2a2200",soon:C.surface};
+          const bds={overdue:C.accent,critical:C.orange,urgent:C.yellow,soon:C.blue};
+          return (
+            <div key={p.id} style={{background:bgs[p.urg]||C.surface,border:`1.5px solid ${bds[p.urg]||C.border}`,borderRadius:12,padding:"14px 16px",animation:"slideIn .35s cubic-bezier(.22,1,.36,1)",boxShadow:"0 8px 32px #00000088"}}>
+              <div style={{display:"flex",justifyContent:"space-between",gap:10}}>
+                <div>
+                  <div style={{fontSize:12,color:bds[p.urg],fontWeight:700,marginBottom:4,fontFamily:"monospace"}}>
+                    {p.urg==="overdue"?"⏰ SÜRESİ GEÇTİ":p.urg==="critical"?"🔥 ACİL":"⚡ HATIRLATMA"}
+                  </div>
+                  <div style={{fontSize:14,color:C.text}}>{p.title}</div>
+                  <div style={{fontSize:11,color:C.textMuted,marginTop:3}}>{p.reason}</div>
+                </div>
+                <button onClick={()=>setPopups(x=>x.filter(y=>y.id!==p.id))} style={{background:"none",border:"none",color:C.textMuted,cursor:"pointer",fontSize:16}}>✕</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* REMINDER MODAL */}
+      {remModal && (
+        <div style={{position:"fixed",inset:0,background:"#00000088",zIndex:8888,display:"flex",alignItems:"center",justifyContent:"center"}} onClick={()=>setRemModal(null)}>
+          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:16,padding:28,width:360,animation:"fadeIn .25s ease"}} onClick={e=>e.stopPropagation()}>
+            <h3 style={{margin:"0 0 6px",fontSize:17}}>⏰ Hatırlatıcı Ayarla</h3>
+            <p style={{color:C.textMuted,fontSize:12,marginBottom:20}}>{tasks.find(t=>t.id===remModal)?.content}</p>
+            <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:16}}>
+              {[{l:"1 gün önce",m:1440},{l:"3 saat önce",m:180},{l:"1 saat önce",m:60},{l:"30 dk önce",m:30},{l:"10 dk önce",m:10}].map(({l,m})=>{
+                const on=(reminders[remModal]||[]).includes(m);
+                return <button key={m} onClick={()=>on?delRem(remModal,m):addRem(remModal,m)}
+                  style={{padding:"7px 14px",borderRadius:8,border:`1px solid ${on?C.green:C.border}`,background:on?"#122e20":"transparent",color:on?C.green:C.textMuted,fontSize:12,cursor:"pointer",fontWeight:on?700:400}}>
+                  {on?"✓ ":""}{l}</button>;
+              })}
+            </div>
+            <div style={{display:"flex",gap:8,marginBottom:20}}>
+              <input type="number" min="1" value={custMin} onChange={e=>setCustMin(e.target.value)} placeholder="Özel (dakika önce)..."
+                style={{flex:1,padding:"9px 12px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,fontSize:13,outline:"none"}} />
+              <button onClick={()=>{if(custMin>0){addRem(remModal,+custMin);setCustMin("");}}}
+                style={{padding:"9px 16px",background:C.accent,border:"none",borderRadius:8,color:"#fff",fontSize:13,cursor:"pointer"}}>Ekle</button>
+            </div>
+            {(reminders[remModal]||[]).length>0 && (
+              <div style={{marginBottom:16}}>
+                <div style={{fontSize:11,color:C.textMuted,fontFamily:"monospace",letterSpacing:1,marginBottom:8}}>AKTİF HATIRLATICILAR</div>
+                <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                  {(reminders[remModal]||[]).sort((a,b)=>b-a).map(m=>(
+                    <span key={m} style={{padding:"4px 10px",background:"#122e20",border:`1px solid ${C.green}`,borderRadius:6,fontSize:12,color:C.green,display:"flex",alignItems:"center",gap:6}}>
+                      {m>=1440?`${m/1440} gün`:m>=60?`${Math.floor(m/60)} saat`:`${m} dk`} önce
+                      <button onClick={()=>delRem(remModal,m)} style={{background:"none",border:"none",color:C.textMuted,cursor:"pointer",fontSize:14,padding:0}}>×</button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            <button onClick={()=>setRemModal(null)} style={{width:"100%",padding:10,background:C.accent,border:"none",borderRadius:8,color:"#fff",fontSize:14,fontWeight:600,cursor:"pointer"}}>Tamam</button>
+          </div>
+        </div>
+      )}
+
+      {/* HEADER */}
+      <div style={{borderBottom:`1px solid ${C.border}`,padding:"15px 28px",display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <div style={{width:32,height:32,background:C.accent,borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",fontSize:17}}>✓</div>
+          <span style={{fontSize:20,fontWeight:700}}>Todoist AI</span>
+          {(urgCounts.overdue+urgCounts.critical)>0 && <span style={{padding:"3px 9px",background:C.accent,borderRadius:10,fontSize:11,fontWeight:700,animation:"blink 1.5s infinite"}}>{urgCounts.overdue+urgCounts.critical} ACİL</span>}
+        </div>
+        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+          {notif!=="granted" && <button onClick={reqNotif} style={{padding:"7px 14px",background:"#1a2a3a",border:`1px solid ${C.blue}`,borderRadius:8,color:C.blue,fontSize:12,cursor:"pointer",fontWeight:600}}>🔔 Bildirimlere İzin Ver</button>}
+          {notif==="granted" && <span style={{fontSize:12,color:C.green}}>🔔 Bildirimler Açık</span>}
+          {["tasks","ai"].map(t=>(
+            <button key={t} onClick={()=>setTab(t)} className="btn-ghost"
+              style={{padding:"7px 16px",borderRadius:8,border:"none",cursor:"pointer",fontSize:13,fontWeight:600,background:tab===t?C.accent:"transparent",color:tab===t?"#fff":C.textMuted,transition:"all .2s"}}>
+              {t==="tasks"?"📋 Görevler":"✨ AI"}
+            </button>
+          ))}
+          <button onClick={logout} className="btn-ghost" style={{padding:"7px 12px",borderRadius:8,border:`1px solid ${C.border}`,cursor:"pointer",fontSize:12,background:"transparent",color:C.textMuted}}>Çıkış</button>
+        </div>
+      </div>
+
+      {/* URGENCY BAR */}
+      {(urgCounts.overdue>0||urgCounts.critical>0||urgCounts.urgent>0) && (
+        <div style={{padding:"10px 28px",borderBottom:`1px solid ${C.border}`,display:"flex",gap:12,flexWrap:"wrap"}}>
+          {urgCounts.overdue>0 && <span style={{fontSize:12,padding:"4px 12px",background:"#2e1212",border:`1px solid ${C.accent}`,borderRadius:8,color:C.accent}}>⏰ {urgCounts.overdue} gecikmiş</span>}
+          {urgCounts.critical>0 && <span style={{fontSize:12,padding:"4px 12px",background:"#2e1a0a",border:`1px solid ${C.orange}`,borderRadius:8,color:C.orange}}>🔥 {urgCounts.critical} kritik</span>}
+          {urgCounts.urgent>0 && <span style={{fontSize:12,padding:"4px 12px",background:"#2a2200",border:`1px solid ${C.yellow}`,borderRadius:8,color:C.yellow}}>⚡ {urgCounts.urgent} bugün</span>}
+        </div>
+      )}
+
+      <div style={{maxWidth:920,margin:"0 auto",padding:"24px 20px"}}>
+        {error && <div style={{background:"#2e1212",border:`1px solid ${C.accent}`,borderRadius:8,padding:"10px 16px",marginBottom:18,color:C.accentSoft,fontSize:13}}>⚠️ {error} <button onClick={()=>setError("")} style={{float:"right",background:"none",border:"none",color:C.accentSoft,cursor:"pointer"}}>✕</button></div>}
+
+        {tab==="tasks" && <>
+          <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:18,flexWrap:"wrap",gap:10}}>
+            <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+              <button onClick={()=>setProj("all")} style={{padding:"5px 13px",borderRadius:20,border:"none",cursor:"pointer",fontSize:12,background:proj==="all"?C.accent:C.surface,color:proj==="all"?"#fff":C.textMuted}}>Tümü ({tasks.length})</button>
+              {projects.map(p=>(
+                <button key={p.id} onClick={()=>setProj(p.id)} style={{padding:"5px 13px",borderRadius:20,border:"none",cursor:"pointer",fontSize:12,background:proj===p.id?C.accent:C.surface,color:proj===p.id?"#fff":C.textMuted}}>
+                  {p.name} ({tasks.filter(t=>t.project_id===p.id).length})
+                </button>
+              ))}
+            </div>
+            <button onClick={()=>setShowAdd(true)} style={{padding:"8px 18px",background:C.accent,border:"none",borderRadius:8,color:"#fff",fontSize:13,fontWeight:700,cursor:"pointer"}}>+ Görev Ekle</button>
+          </div>
+
+          {showAdd && (
+            <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:12,padding:22,marginBottom:18,animation:"fadeIn .2s ease"}}>
+              <h3 style={{margin:"0 0 14px",fontSize:15}}>Yeni Görev</h3>
+              <input value={newT.content} onChange={e=>setNewT(p=>({...p,content:e.target.value}))} placeholder="Görev adı..."
+                style={{width:"100%",padding:"10px 12px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,fontSize:14,marginBottom:10,boxSizing:"border-box",outline:"none"}} />
+              <div style={{display:"flex",gap:8,marginBottom:10,flexWrap:"wrap"}}>
+                <select value={newT.priority} onChange={e=>setNewT(p=>({...p,priority:e.target.value}))} style={{flex:1,minWidth:120,padding:"8px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,fontSize:13,outline:"none"}}>
+                  <option value={4}>🔴 P1 - Acil</option><option value={3}>🟠 P2 - Yüksek</option><option value={2}>🔵 P3 - Orta</option><option value={1}>⚪ P4 - Düşük</option>
+                </select>
+                <select value={newT.project_id} onChange={e=>setNewT(p=>({...p,project_id:e.target.value}))} style={{flex:1,minWidth:120,padding:"8px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,fontSize:13,outline:"none"}}>
+                  <option value="">Proje seç...</option>
+                  {projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+                <input value={newT.due_string} onChange={e=>setNewT(p=>({...p,due_string:e.target.value}))} placeholder="Tarih (yarın, Pazartesi...)"
+                  style={{flex:1,minWidth:140,padding:"8px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,fontSize:13,outline:"none"}} />
+              </div>
+              <div style={{display:"flex",gap:8}}>
+                <button onClick={addTask} style={{padding:"8px 20px",background:C.accent,border:"none",borderRadius:8,color:"#fff",fontSize:13,fontWeight:600,cursor:"pointer"}}>Ekle</button>
+                <button onClick={()=>setShowAdd(false)} style={{padding:"8px 14px",background:"transparent",border:`1px solid ${C.border}`,borderRadius:8,color:C.textMuted,fontSize:13,cursor:"pointer"}}>İptal</button>
+              </div>
+            </div>
+          )}
+
+          {loading ? <div style={{textAlign:"center",padding:60,color:C.textMuted}}>Yükleniyor...</div>
+          : filtered.length===0 ? <div style={{textAlign:"center",padding:60,color:C.textMuted}}><div style={{fontSize:40,marginBottom:10}}>🎉</div>Tüm görevler tamamlandı!</div>
+          : <div style={{display:"flex",flexDirection:"column",gap:7}}>
+              {[...filtered].sort((a,b)=>{
+                const o={overdue:0,critical:1,urgent:2,soon:3,normal:4,none:5};
+                return (o[urgency(a)]-o[urgency(b)])||(b.priority-a.priority);
+              }).map(task=>{
+                const pc=PRI[task.priority]||PRI[1];
+                const urg=urgency(task);
+                const us=URG_STYLE[urg];
+                const hasRem=(reminders[task.id]||[]).length>0;
+
+                return editT?.id===task.id ? (
+                  <div key={task.id} style={{background:C.surface,border:`1.5px solid ${C.accent}`,borderRadius:10,padding:16}}>
+                    <input value={editT.content} onChange={e=>setEditT(p=>({...p,content:e.target.value}))}
+                      style={{width:"100%",padding:"8px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,color:C.text,fontSize:14,marginBottom:8,boxSizing:"border-box",outline:"none"}} />
+                    <div style={{display:"flex",gap:8,marginBottom:10}}>
+                      <select value={editT.priority} onChange={e=>setEditT(p=>({...p,priority:e.target.value}))} style={{flex:1,padding:"7px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,color:C.text,fontSize:12,outline:"none"}}>
+                        <option value={4}>🔴 P1</option><option value={3}>🟠 P2</option><option value={2}>🔵 P3</option><option value={1}>⚪ P4</option>
+                      </select>
+                      <input value={editT.due_string||""} onChange={e=>setEditT(p=>({...p,due_string:e.target.value}))} placeholder="Tarih..."
+                        style={{flex:1,padding:"7px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,color:C.text,fontSize:12,outline:"none"}} />
+                    </div>
+                    <div style={{display:"flex",gap:8}}>
+                      <button onClick={updateTask} style={{padding:"6px 16px",background:C.green,border:"none",borderRadius:6,color:"#fff",fontSize:12,cursor:"pointer"}}>Kaydet</button>
+                      <button onClick={()=>setEditT(null)} style={{padding:"6px 12px",background:"transparent",border:`1px solid ${C.border}`,borderRadius:6,color:C.textMuted,fontSize:12,cursor:"pointer"}}>İptal</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={task.id} className="task-row" style={{background:C.surface,border:us.border,borderRadius:10,padding:"13px 15px",display:"flex",alignItems:"flex-start",gap:12,boxShadow:us.glow,transition:"all .2s"}}>
+                    <button onClick={()=>complete(task.id)} disabled={compId===task.id}
+                      style={{width:21,height:21,borderRadius:"50%",border:`2px solid ${pc.color}`,background:"transparent",cursor:"pointer",flexShrink:0,marginTop:2}} />
+                    <div style={{flex:1,minWidth:0}}>
+                      <div style={{fontSize:14,color:C.text,marginBottom:5}}>{task.content}</div>
+                      <div style={{display:"flex",gap:7,flexWrap:"wrap",alignItems:"center"}}>
+                        <span style={{fontSize:10,padding:"2px 7px",borderRadius:4,background:pc.bg,color:pc.color,fontWeight:700}}>{pc.label}</span>
+                        <span style={{fontSize:11,color:C.textMuted}}>{getProjName(task.project_id)}</span>
+                        {task.due?.string && <span style={{fontSize:11,color:urg==="overdue"?C.accent:urg==="critical"?C.orange:urg==="urgent"?C.yellow:C.textMuted}}>📅 {task.due.string}</span>}
+                        {us.badge && <span style={{fontSize:10,padding:"2px 8px",borderRadius:4,background:us.badge.bg,color:us.badge.text,fontWeight:700}}>{us.badge.label}</span>}
+                        {hasRem && <span style={{fontSize:10,color:C.green}}>🔔 {reminders[task.id].length} hatırlatıcı</span>}
+                      </div>
+                    </div>
+                    <div style={{display:"flex",gap:5,flexShrink:0}}>
+                      <button onClick={()=>setRemModal(task.id)} style={{padding:"4px 9px",background:hasRem?"#122e20":"transparent",border:`1px solid ${hasRem?C.green:C.border}`,borderRadius:6,color:hasRem?C.green:C.textMuted,fontSize:12,cursor:"pointer"}}>🔔</button>
+                      <button onClick={()=>setEditT(task)} style={{padding:"4px 9px",background:"transparent",border:`1px solid ${C.border}`,borderRadius:6,color:C.textMuted,fontSize:12,cursor:"pointer"}}>✏️</button>
+                      <button onClick={()=>deleteTask(task.id)} style={{padding:"4px 9px",background:"transparent",border:`1px solid ${C.border}`,borderRadius:6,color:C.textMuted,fontSize:12,cursor:"pointer"}}>🗑️</button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>}
+        </>}
+
+        {tab==="ai" && <div>
+          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:12,padding:24,marginBottom:22}}>
+            <h3 style={{margin:"0 0 6px",fontSize:18}}>✨ AI Görev Önerileri</h3>
+            <p style={{color:C.textMuted,fontSize:13,margin:"0 0 18px"}}>Görevlerinizi analiz ederek akıllı öneriler sunuyorum.</p>
+            <div style={{display:"flex",gap:10}}>
+              <input value={aiPrompt} onChange={e=>setAiP(e.target.value)} onKeyDown={e=>e.key==="Enter"&&aiSuggest()} placeholder="Örn: 'Sağlık hedeflerim için görevler öner'..."
+                style={{flex:1,padding:"11px 14px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,color:C.text,fontSize:14,outline:"none"}} />
+              <button onClick={aiSuggest} disabled={aiLoad} style={{padding:"11px 22px",background:aiLoad?C.border:C.accent,border:"none",borderRadius:8,color:"#fff",fontSize:14,fontWeight:700,cursor:aiLoad?"default":"pointer"}}>
+                {aiLoad?"⏳...":"Öner"}
+              </button>
+            </div>
+          </div>
+          {aiSug.length>0 && <div style={{display:"flex",flexDirection:"column",gap:9}}>
+            {aiSug.map((s,i)=>{
+              const pc=PRI[s.priority]||PRI[1];
+              return (
+                <div key={i} style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:10,padding:"13px 15px",display:"flex",alignItems:"center",gap:12}}>
+                  <div style={{flex:1}}>
+                    <div style={{fontSize:14,marginBottom:5}}>{s.content}</div>
+                    <div style={{display:"flex",gap:8}}>
+                      <span style={{fontSize:10,padding:"2px 7px",borderRadius:4,background:pc.bg,color:pc.color,fontWeight:700}}>{pc.label}</span>
+                      {s.due_string && <span style={{fontSize:11,color:C.yellow}}>📅 {s.due_string}</span>}
+                    </div>
+                  </div>
+                  <button onClick={()=>addSug(s)} style={{padding:"7px 16px",background:C.green,border:"none",borderRadius:8,color:"#fff",fontSize:13,fontWeight:600,cursor:"pointer"}}>+ Ekle</button>
+                </div>
+              );
+            })}
+          </div>}
+          {!aiLoad&&aiSug.length===0 && <div style={{textAlign:"center",padding:60,color:C.textMuted}}><div style={{fontSize:44,marginBottom:10}}>🤖</div><p>Yukarıya bir istek yazın, AI görevlerinizi analiz etsin!</p></div>}
+        </div>}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
